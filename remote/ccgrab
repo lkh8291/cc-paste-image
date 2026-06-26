@@ -1,20 +1,185 @@
 #!/usr/bin/env bash
-# ccgrab — print the absolute path of the latest clipboard image on this (CC) machine.
+# ccgrab — obtain the latest clipboard screenshot on THIS (Claude Code) machine and
+# print the absolute path of the saved PNG on stdout. On failure: nothing on stdout,
+# a human-readable diagnostic on stderr, and a non-zero exit.
 #
-#   * On WSL: grabs the Windows clipboard image DIRECTLY via powershell.exe and saves it.
-#   * Otherwise: returns the newest image already captured under $CC_CLIP_DIR
-#     (e.g. one decoded by the cc-paste-hook after you pasted a CCIMG blob).
+# Fallback order:
+#   1. TUNNEL   GET http://127.0.0.1:$CC_CLIP_PORT/clip  (ccimg.exe's HTTP server on
+#               Windows, reached over an SSH reverse tunnel: ssh -R PORT:localhost:PORT).
+#               This is the primary, out-of-band path — the user pastes nothing.
+#   2. WSL      grab the Windows clipboard DIRECTLY via powershell.exe.
+#   3. LEGACY   newest image already under $CC_CLIP_DIR (e.g. one decoded by the
+#               cc-paste-hook after pasting a CCIMG:v1: blob).
 #
-# Prints the PNG path on stdout, or "NO_IMAGE" on stderr with a non-zero exit.
-set -euo pipefail
+# Config (env, all optional):
+#   CC_CLIP_PORT     tunnel port            (default 8765; must match ccimg.exe + the -R)
+#   CC_CLIP_TOKEN    shared secret          (default empty; sent as the X-CC-Token header)
+#   CC_CLIP_HOST     tunnel host            (default 127.0.0.1)
+#   CC_CLIP_DIR      where PNGs are saved   (default /tmp/cc-clip)
+#   CC_CLIP_TIMEOUT  fetch timeout, seconds (default 5)
+#
+# Fetch backends, tried in order of availability: curl -> wget -> bash /dev/tcp.
+# Every backend's result is validated against the PNG signature before being accepted.
 
-dir="${CC_CLIP_DIR:-/tmp/cc-clip}"
-mkdir -p "$dir"
+set -u
+set -o pipefail
+
+PORT="${CC_CLIP_PORT:-8765}"
+TOKEN="${CC_CLIP_TOKEN:-}"
+HOST="${CC_CLIP_HOST:-127.0.0.1}"
+DIR="${CC_CLIP_DIR:-/tmp/cc-clip}"
+TIMEOUT="${CC_CLIP_TIMEOUT:-5}"
+CONNECT_TIMEOUT=2
+HTTP_PATH="/clip"
+URL="http://$HOST:$PORT$HTTP_PATH"
+
+PNG_HEX="89504e470d0a1a0a"   # \x89 P N G \r \n \x1a \n
+
+HTTP_STATUS="000"            # set by the fetch backends; used for diagnostics
+TUNNEL_TRIED=0
+WSL_TRIED=0
+
+mkdir -p "$DIR" 2>/dev/null || true
+
+# ---------------------------------------------------------------------------- utils
 
 is_wsl() { grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; }
 
+is_png() { # $1=file -> 0 if it begins with the 8-byte PNG signature
+  [ -s "$1" ] || return 1
+  local sig
+  sig="$(head -c 8 -- "$1" 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n')" || return 1
+  [ "$sig" = "$PNG_HEX" ]
+}
+
+unique_path() { # echo a fresh, collision-free destination path
+  local ts n=0 p
+  ts="$(date +%Y%m%d-%H%M%S)"
+  p="$DIR/img-$ts.png"
+  while [ -e "$p" ]; do n=$((n + 1)); p="$DIR/img-$ts-$n.png"; done
+  printf '%s' "$p"
+}
+
+# ------------------------------------------------------------------- fetch backends
+# Each backend writes the response body to $1 and sets HTTP_STATUS. It returns 0 only
+# when an HTTP 200 with a non-empty body was stored (PNG validation happens in the caller).
+
+fetch_curl() { # $1=dest
+  # Pass the token via a curl config read from stdin (-K -), never on argv, so it
+  # can't be seen in `ps`/`/proc` by other users on a shared host.
+  local tmp="$1" code cfg=""
+  [ -n "$TOKEN" ] && cfg="header = \"X-CC-Token: $TOKEN\""
+  code="$(printf '%s\n' "$cfg" | curl -sS -o "$tmp" -w '%{http_code}' \
+            --connect-timeout "$CONNECT_TIMEOUT" --max-time "$TIMEOUT" -K - "$URL" 2>/dev/null || true)"
+  [ -n "$code" ] || code="000"
+  HTTP_STATUS="$code"
+  [ "$code" = "200" ] && [ -s "$tmp" ]
+}
+
+fetch_wget() { # $1=dest
+  local tmp="$1"
+  local -a a=(wget -q -O "$tmp" -T "$TIMEOUT" -t 1)
+  [ -n "$TOKEN" ] && a+=(--header "X-CC-Token: $TOKEN")
+  a+=("$URL")
+  if "${a[@]}" 2>/dev/null; then
+    if [ -s "$tmp" ]; then HTTP_STATUS="200"; return 0; fi
+    HTTP_STATUS="204"; return 1            # 2xx but empty body == "no image"
+  fi
+  HTTP_STATUS="000"; return 1              # transport error or HTTP >=400
+}
+
+# Pure-bash HTTP/1.0 GET — the last-resort backend when neither curl nor wget exists.
+# We read the status line + headers as text (bash `read` pulls one byte at a time from a
+# socket, so it never over-reads the body), then `cat` the remaining bytes verbatim. The
+# body is delimited by the server closing the connection (we send Connection: close), so
+# the whole exchange runs under `timeout` (when available) to guarantee it can never hang.
+DEVTCP_PROG='
+  host="$1"; port="$2"; path="$3"; out="$4"; stf="$5"; token="$CC_TOK"
+  cr=$(printf "\r")
+  exec 3<>"/dev/tcp/$host/$port" || { echo 000 > "$stf"; exit 1; }
+  {
+    printf "GET %s HTTP/1.0\r\n" "$path"
+    printf "Host: %s:%s\r\n" "$host" "$port"
+    [ -n "$token" ] && printf "X-CC-Token: %s\r\n" "$token"
+    printf "Connection: close\r\n\r\n"
+  } >&3
+  status=""
+  {
+    IFS= read -r status
+    while IFS= read -r line; do
+      line="${line%$cr}"
+      [ -z "$line" ] && break
+    done
+    cat
+  } <&3 > "$out"
+  exec 3>&- 3<&-
+  status="${status#HTTP/* }"          # "HTTP/1.0 200 OK\r" -> "200 OK\r"
+  status="${status%%[!0-9]*}"         # -> "200"
+  [ -n "$status" ] && printf "%s" "$status" > "$stf" || echo 000 > "$stf"
+'
+
+fetch_devtcp() { # $1=dest -> 0 on a 200/non-empty body; sets HTTP_STATUS
+  local tmp="$1" stf="$1.status" rc
+  local -a wrap=()
+  command -v timeout >/dev/null 2>&1 && wrap=(timeout "$TIMEOUT")
+  # Token goes through the environment (CC_TOK), not argv.
+  CC_TOK="$TOKEN" "${wrap[@]}" bash -c "$DEVTCP_PROG" _ \
+    "$HOST" "$PORT" "$HTTP_PATH" "$tmp" "$stf"
+  rc=$?
+  if [ -f "$stf" ]; then HTTP_STATUS="$(cat "$stf" 2>/dev/null)"; rm -f "$stf"; else HTTP_STATUS="000"; fi
+  [ -n "$HTTP_STATUS" ] || HTTP_STATUS="000"
+  [ "$rc" = 0 ] && [ "$HTTP_STATUS" = "200" ] && [ -s "$tmp" ]
+}
+
+fetch_clip() { # $1=dest -> 0 if a 200/non-empty body was saved; sets HTTP_STATUS
+  if command -v curl >/dev/null 2>&1; then fetch_curl "$1"; return; fi
+  if command -v wget >/dev/null 2>&1; then fetch_wget "$1"; return; fi
+  fetch_devtcp "$1"
+}
+
+# --------------------------------------------------------------------- diagnostics
+
+tunnel_reason() {
+  case "$HTTP_STATUS" in
+    000)      echo "no response — the SSH reverse tunnel is missing or ccimg.exe isn't running" ;;
+    401|403)  echo "unauthorized — CC_CLIP_TOKEN does not match the daemon's token" ;;
+    204)      echo "connected, but there is no image on the Windows clipboard" ;;
+    404)      echo "connected, but $HTTP_PATH was not found — update ccimg.exe" ;;
+    413)      echo "the clipboard image is too large to transfer" ;;
+    200)      echo "got a 200 response but the body was not a valid PNG" ;;
+    *)        echo "unexpected HTTP $HTTP_STATUS" ;;
+  esac
+}
+
+fail() {
+  {
+    echo "NO_IMAGE: could not obtain a clipboard image."
+    if [ "$TUNNEL_TRIED" = 1 ]; then
+      echo "  - tunnel  $URL"
+      echo "      $(tunnel_reason)"
+    fi
+    if [ "$WSL_TRIED" = 1 ]; then
+      echo "  - WSL     powershell.exe Get-Clipboard -Format Image: no image found"
+    fi
+    echo "  - legacy  newest $DIR/*.png: none found"
+    echo
+    echo "Fix:"
+    echo "  SSH/VM : keep ccimg.exe running on Windows, copy a screenshot (Win+Shift+S),"
+    echo "           and make sure the SSH reverse tunnel reaches Windows, e.g.:"
+    echo "             ssh -R $PORT:127.0.0.1:$PORT user@host"
+    echo "           Multi-hop (Windows->mac->linux): use ProxyJump so -R resolves on Windows,"
+    echo "           e.g.  ssh -J mac -R $PORT:127.0.0.1:$PORT linux  (not nested ssh hops)."
+    echo "  WSL    : copy a screenshot (Win+Shift+S), then re-run."
+  } >&2
+  exit 1
+}
+
+# --------------------------------------------------------------------------- main
+
 if is_wsl && command -v powershell.exe >/dev/null 2>&1; then
-  out="$dir/img-$(date +%Y%m%d-%H%M%S).png"
+  # WSL: there is no SSH tunnel — read the Windows clipboard directly via PowerShell.
+  WSL_TRIED=1
+  out="$(unique_path)"
   ps='Add-Type -AssemblyName System.Drawing | Out-Null;
       $i = Get-Clipboard -Format Image;
       if ($null -eq $i) { exit 3 };
@@ -22,19 +187,43 @@ if is_wsl && command -v powershell.exe >/dev/null 2>&1; then
       $i.Save($m, [System.Drawing.Imaging.ImageFormat]::Png);
       [Convert]::ToBase64String($m.ToArray())'
   if powershell.exe -NoProfile -Command "$ps" 2>/dev/null \
-        | tr -d '\r' | base64 -d > "$out" 2>/dev/null && [ -s "$out" ]; then
-    echo "$out"
+        | tr -d '\r' | base64 -d > "$out" 2>/dev/null && is_png "$out"; then
+    printf '%s\n' "$out"
     exit 0
   fi
-  rm -f "$out"
-  # fall through to newest-file fallback
+  rm -f "$out" 2>/dev/null || true
+  # No image on the Windows clipboard yet — fall through to the legacy dir below.
+else
+  # SSH / VM: the primary path is the live clipboard from ccimg.exe over the -R tunnel.
+  TUNNEL_TRIED=1
+  tmp="$(mktemp "${TMPDIR:-/tmp}/ccgrab.XXXXXX" 2>/dev/null)" || tmp="$DIR/.ccgrab.$$"
+  if fetch_clip "$tmp" && is_png "$tmp"; then
+    out="$(unique_path)"
+    if mv -f "$tmp" "$out" 2>/dev/null; then
+      printf '%s\n' "$out"
+      exit 0
+    fi
+  fi
+  rm -f "$tmp" 2>/dev/null || true
+
+  # If the daemon ANSWERED (any HTTP status) but gave no usable image — e.g. 204 (empty
+  # clipboard), 401 (bad token), 413 — that answer is authoritative. Do NOT fall back to a
+  # stale PNG from a previous paste; fail with the specific reason instead. Only a transport
+  # failure (HTTP_STATUS=000: no tunnel / daemon down) falls through to the legacy dir.
+  if [ "$HTTP_STATUS" != "000" ]; then
+    fail
+  fi
 fi
 
-newest="$(ls -t "$dir"/*.png 2>/dev/null | head -1 || true)"
-if [ -n "$newest" ] && [ -s "$newest" ]; then
-  echo "$newest"
-  exit 0
-fi
+# Legacy: newest valid PNG already decoded under $DIR (from a pasted CCIMG:v1: blob).
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  if is_png "$f"; then
+    printf '%s\n' "$f"
+    exit 0
+  fi
+done <<EOF
+$(ls -t "$DIR"/*.png 2>/dev/null || true)
+EOF
 
-echo "NO_IMAGE" >&2
-exit 1
+fail

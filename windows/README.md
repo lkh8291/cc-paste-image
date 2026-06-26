@@ -1,7 +1,12 @@
 # ccimg.exe — Windows tray app
 
-Encodes clipboard screenshots into a `CCIMG:v1:<base64>` payload for pasting into Claude
-Code on a remote machine, while keeping the image pasteable into PPT/Word/Paint.
+Two ways to get a clipboard screenshot to Claude Code on a remote machine:
+
+- **Serve over SSH (recommended, no paste):** a tiny loopback HTTP server hands the live
+  clipboard PNG to an SSH reverse tunnel (`-R 8765:127.0.0.1:8765`); `/paste-image` fetches
+  it. No base64 ever appears in the transcript.
+- **Paste fallback:** it re-publishes the clipboard with a `CCIMG:v1:<base64>` text payload
+  you paste into Claude Code — while keeping the image pasteable into PPT/Word/Paint.
 
 ## Get it (no build)
 
@@ -17,11 +22,23 @@ install. First launch may trigger SmartScreen (unsigned): **More info → Run an
 
 ## Use
 
-- Double-click → it sits in the system tray and watches the clipboard.
+- Double-click → it sits in the system tray, watches the clipboard, and (by default) serves
+  the clipboard on `127.0.0.1:8765` for the SSH tunnel.
 - **Left-click** the tray icon: toggle watching (colour = on, grey = paused).
-- **Double-click**: encode the clipboard image now.
-- **Right-click**: menu (watch toggle · encode now · *Start at login* · exit).
+- **Double-click**: encode the clipboard image now (paste fallback).
+- **Right-click**: menu — watch toggle · encode now · **Serve clipboard for SSH** ·
+  **Copy remote setup** · **Copy curl test command** · **Regenerate token** ·
+  *Start at login* · exit.
 - `ccimg.exe --once`: one-shot encode then exit — handy to bind to a hotkey.
+
+### Serve over SSH (no paste)
+
+The server binds **loopback only** (`127.0.0.1` + `::1`). Reach it from the remote with a
+reverse tunnel — `-R 8765:127.0.0.1:8765`, or the `~/.ssh/config` block from **Copy remote
+setup** (multi-hop uses `ProxyJump`). A random `X-CC-Token` (stored in
+`HKCU\Software\ccimg`) is required; export it as `CC_CLIP_TOKEN` on the remote. Never expose
+the port off loopback or via SSH `GatewayPorts`. Full setup: see the
+[top-level README](../README.md#the-no-paste-tunnel).
 
 ## Build from source (optional)
 
