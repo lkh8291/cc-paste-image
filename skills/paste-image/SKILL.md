@@ -45,20 +45,17 @@ You do not choose the method — just run the command.
    your own words. The fix is almost always one of:
 
    - **Copy a screenshot first** — nothing is on the clipboard yet (Windows: `Win`+`Shift`+`S`).
-   - **SSH / VM:** make sure `ccimg.exe` is running in the Windows tray (with *Serve
-     clipboard for SSH* enabled) **and** that the SSH reverse tunnel is in place. Tell the
-     user to reconnect adding:
-     ```
-     ssh -R 8765:127.0.0.1:8765  user@host
-     ```
-     On a **multi-hop** chain (e.g. Windows → mac → linux) the reverse forward must resolve
-     back on the **Windows** origin, so use `ProxyJump` rather than chained `ssh` hops:
-     ```
-     ssh -J mac -R 8765:127.0.0.1:8765  linux
-     ```
-     (the easiest setup is the *Copy remote setup* tray menu, which writes a ready-made
-     `~/.ssh/config` block). If they set a custom `CC_CLIP_PORT`/`CC_CLIP_TOKEN`, the port and
-     token must match on the daemon and here.
+   - **Direct VM (single-hop SSH):** make sure `ccimg.exe` is running in the Windows tray
+     (with *Serve clipboard for SSH* enabled) **and** that the SSH reverse tunnel is in
+     place. Tell the user to reconnect adding `-R 8765:127.0.0.1:8765` (or to add a
+     `RemoteForward 8765 127.0.0.1:8765` line to `~/.ssh/config`). The *Copy remote setup*
+     tray menu writes a ready-made block. Port/token (`CC_CLIP_PORT`/`CC_CLIP_TOKEN`) must
+     match the daemon and here.
+   - **Multi-hop SSH (e.g. Windows → mac → linux):** the tunnel must be forwarded on *every*
+     hop, which is easy to forget — so the simplest path is **not** the tunnel: have the user
+     **paste the `CCIMG:v1:` text** that `ccimg.exe` puts on the clipboard straight into
+     Claude Code (no setup at all). The hook decodes it and this skill will then find it via
+     the legacy fallback.
    - **WSL:** no tunnel needed — just copy a screenshot and re-run `/paste-image`.
 
    Do not retry blindly; surface the specific reason from the diagnostic so the user can act.

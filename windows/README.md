@@ -2,11 +2,14 @@
 
 Two ways to get a clipboard screenshot to Claude Code on a remote machine:
 
-- **Serve over SSH (recommended, no paste):** a tiny loopback HTTP server hands the live
+- **Paste (default, works everywhere):** it re-publishes the clipboard with a
+  `CCIMG:v1:<base64>` text payload you paste into Claude Code — while keeping the image
+  pasteable into PPT/Word/Paint. Nothing to set up; the only cost is that the base64 stays
+  visible in the transcript. This is the path to use on multi-hop SSH.
+- **Serve over SSH (optional, no paste):** a tiny loopback HTTP server hands the live
   clipboard PNG to an SSH reverse tunnel (`-R 8765:127.0.0.1:8765`); `/paste-image` fetches
-  it. No base64 ever appears in the transcript.
-- **Paste fallback:** it re-publishes the clipboard with a `CCIMG:v1:<base64>` text payload
-  you paste into Claude Code — while keeping the image pasteable into PPT/Word/Paint.
+  it, so no base64 appears. Cheap on a direct VM / WSL; usually not worth the per-hop setup
+  on a multi-hop chain.
 
 ## Get it (no build)
 
@@ -31,14 +34,15 @@ install. First launch may trigger SmartScreen (unsigned): **More info → Run an
   *Start at login* · exit.
 - `ccimg.exe --once`: one-shot encode then exit — handy to bind to a hotkey.
 
-### Serve over SSH (no paste)
+### Serve over SSH (optional, no paste)
 
 The server binds **loopback only** (`127.0.0.1` + `::1`). Reach it from the remote with a
 reverse tunnel — `-R 8765:127.0.0.1:8765`, or the `~/.ssh/config` block from **Copy remote
-setup** (multi-hop uses `ProxyJump`). A random `X-CC-Token` (stored in
-`HKCU\Software\ccimg`) is required; export it as `CC_CLIP_TOKEN` on the remote. Never expose
-the port off loopback or via SSH `GatewayPorts`. Full setup: see the
-[top-level README](../README.md#the-no-paste-tunnel).
+setup**. A random `X-CC-Token` (stored in `HKCU\Software\ccimg`) is required; export it as
+`CC_CLIP_TOKEN` on the remote. Never expose the port off loopback or via SSH `GatewayPorts`.
+Best on a direct VM or WSL; on a multi-hop chain the forward must be repeated on every hop,
+so the paste flow is usually simpler there. Full setup: see the
+[top-level README](../README.md#optional-the-no-paste-paths).
 
 ## Build from source (optional)
 
