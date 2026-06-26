@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# ccgrab — print the absolute path of the latest clipboard image on this (CC) machine.
+#
+#   * On WSL: grabs the Windows clipboard image DIRECTLY via powershell.exe and saves it.
+#   * Otherwise: returns the newest image already captured under $CC_CLIP_DIR
+#     (e.g. one decoded by the cc-paste-hook after you pasted a CCIMG blob).
+#
+# Prints the PNG path on stdout, or "NO_IMAGE" on stderr with a non-zero exit.
+set -euo pipefail
+
+dir="${CC_CLIP_DIR:-/tmp/cc-clip}"
+mkdir -p "$dir"
+
+is_wsl() { grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; }
+
+if is_wsl && command -v powershell.exe >/dev/null 2>&1; then
+  out="$dir/img-$(date +%Y%m%d-%H%M%S).png"
+  ps='Add-Type -AssemblyName System.Drawing | Out-Null;
+      $i = Get-Clipboard -Format Image;
+      if ($null -eq $i) { exit 3 };
+      $m = New-Object System.IO.MemoryStream;
+      $i.Save($m, [System.Drawing.Imaging.ImageFormat]::Png);
+      [Convert]::ToBase64String($m.ToArray())'
+  if powershell.exe -NoProfile -Command "$ps" 2>/dev/null \
+        | tr -d '\r' | base64 -d > "$out" 2>/dev/null && [ -s "$out" ]; then
+    echo "$out"
+    exit 0
+  fi
+  rm -f "$out"
+  # fall through to newest-file fallback
+fi
+
+newest="$(ls -t "$dir"/*.png 2>/dev/null | head -1 || true)"
+if [ -n "$newest" ] && [ -s "$newest" ]; then
+  echo "$newest"
+  exit 0
+fi
+
+echo "NO_IMAGE" >&2
+exit 1
